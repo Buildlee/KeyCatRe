@@ -195,23 +195,29 @@
   wheel.scale.set(0.016, 0.012, 0.03);
   wheel.position.set(0, onTop(0, ML * 0.5) + 0.004, ML * 0.5);
   wheel.renderOrder = 7;
-  // The left and right buttons light up on a click, like the keys do. Each half is the quadrant of
-  // the shell it covers: one either side of the seam, both reaching from the seam to the front.
+  // The left and right buttons light up on a click, like the keys do: a thin shell laid over the
+  // front half of the dome, one either side of the seam. Phis 0..π/2 cover screen left, π/2..π screen
+  // right, and the same egg-shaped squash the dome gets keeps the two in step.
   const padGeo = start => {
-    const g = new THREE.CircleGeometry(1, 18, start, Math.PI / 2);
-    g.rotateX(Math.PI / 2);
+    const g = new THREE.SphereGeometry(1, 26, 12, start, Math.PI / 2, 0, Math.PI / 2);
+    const q = g.attributes.position;
+    for (let i = 0; i < q.count; i++) {
+      const x = q.getX(i), y = q.getY(i), z = q.getZ(i);
+      q.setXYZ(i, x * (1 - 0.14 * z), y * (1 - 0.18 * z), z);
+    }
     return g;
   };
-  const padMat = () => new THREE.MeshBasicMaterial({ color: '#b9d84f', transparent: true, opacity: 0, depthTest: false });
-  // Screen-left half of the shell is theta π/2..π, screen-right is 0..π/2. The cat's board already
-  // mirrors the user (left-hand keys land on screen right), so the user's left button does the same
-  // and lights the screen-right half.
+  // A flat patch used to sit here, but its normal faced down, so seen from above it was back-face
+  // culled and no click ever showed. A shell just outside the dome reads from any angle.
+  const padMat = () => new THREE.MeshBasicMaterial({ color: '#b9d84f', transparent: true, opacity: 0, side: THREE.DoubleSide });
+  // The cat's board already mirrors the user (left-hand keys land on screen right), so the user's
+  // left button does the same and lights the screen-right half.
   const leftMat = padMat(), rightMat = padMat();
-  const leftButton = new THREE.Mesh(padGeo(0), leftMat);
-  const rightButton = new THREE.Mesh(padGeo(Math.PI / 2), rightMat);
+  const leftButton = new THREE.Mesh(padGeo(Math.PI / 2), leftMat);
+  const rightButton = new THREE.Mesh(padGeo(0), rightMat);
   for (const pad of [leftButton, rightButton]) {
-    pad.scale.set(MW * 0.78, 1, ML * 0.82);
-    pad.position.set(0.004, onTop(0.04, ML * 0.4) + 0.001, ML * 0.08);
+    // A hair outside the dome: enough to clear depth fighting, not enough to show as a rim.
+    pad.scale.set(MW + 0.004, MH + 0.004, ML + 0.004);
     pad.renderOrder = 5;
   }
   shape.add(shell('#f4f1e6', 0.03, -2), shell('#1d1d1b', 0.013, -1), dome, leftButton, rightButton, seam.mesh, wheel);
