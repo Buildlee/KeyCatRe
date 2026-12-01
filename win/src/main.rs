@@ -75,6 +75,9 @@ struct Host {
     drag: Option<Drag>,
     pending_delta: (f64, f64),
     last_cursor: (i32, i32),
+    /// The monitor the panel sits on, in physical pixels (x, y, w, h). The pointer is mapped onto
+    /// it so the page can put the real cursor's path on the mat in its own 0..1 space.
+    screen: Option<(f64, f64, f64, f64)>,
     key_events: u64,
     held: HashSet<u32>,
     /// Hidden because another app is maximized, not because the user asked: the menu's 显示 puts
@@ -338,7 +341,18 @@ fn tick(app: &AppHandle) {
         let mut h = host(app);
         if cursor != h.last_cursor {
             h.last_cursor = cursor;
-            calls.push(format!("cat.cursor({},{})", cursor.0, cursor.1));
+            // The pointer's place on the whole screen, 0..1, for the mat: the page works in its own
+            // little frame, and this is the only way it can know where the real cursor is in it.
+            let map = h.screen.map(|(sx, sy, sw, sh)| {
+                (
+                    ((pointer.x - sx) / sw).clamp(0.0, 1.0),
+                    ((pointer.y - sy) / sh).clamp(0.0, 1.0),
+                )
+            });
+            calls.push(match map {
+                Some((u, v)) => format!("cat.cursor({},{},{u:.4},{v:.4})", cursor.0, cursor.1),
+                None => format!("cat.cursor({},{})", cursor.0, cursor.1),
+            });
         }
         if h.pending_delta != (0.0, 0.0) {
             calls.push(format!("cat.mouseMove({:.1},{:.1})", h.pending_delta.0, h.pending_delta.1));
@@ -885,6 +899,20 @@ fn write_status(app: &AppHandle, ticks: f64) {
 
 // MARK: Lifecycle
 
+/// The monitor the panel is on, in physical pixels. Cheap enough to read once at start-up; a
+/// second monitor or a resolution change only costs a stale mapping, not a wrong one.
+fn panel_screen(app: &AppHandle) -> Option<(f64, f64, f64, f64)> {
+    let monitor = panel(app)?.current_monitor().ok().flatten()?;
+    let size = monitor.size();
+    let origin = monitor.position();
+    Some((
+        f64::from(origin.x),
+        f64::from(origin.y),
+        f64::from(size.width),
+        f64::from(size.height),
+    ))
+}
+
 fn setup(app: &AppHandle) -> tauri::Result<()> {
     let dir = app.path().app_data_dir()?;
     let _ = DATA_DIR.set(dir.clone());
@@ -897,12 +925,16 @@ fn setup(app: &AppHandle) -> tauri::Result<()> {
         drag: None,
         pending_delta: (0.0, 0.0),
         last_cursor: (-9999, -9999),
+        screen: None,
         key_events: 0,
         held: HashSet::new(),
         auto_hidden: false,
         manual_hidden: false,
     }));
     create_panel(app)?;
+    let screen = panel_screen(app);
+    log(&format!("screen {screen:?}"));
+    host(app).screen = screen;
     TrayIconBuilder::with_id(TRAY)
         .icon(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .tooltip("KeyCat")

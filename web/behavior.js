@@ -571,14 +571,13 @@
       last = now();
       raf = requestAnimationFrame(loop);
     },
+    // A delta in one go: what a wheel notch arrives as. The pointer stream comes through `cursor`.
     mouseMove(dx, dy) {
       const t = now();
       if (Math.abs(dx) + Math.abs(dy) < 0.5) return;
       S.lastMouse = t;
-      // Distance travelled, for the pointer speed that makes the cat curious.
       S.moves.push([t, Math.hypot(dx, dy)]);
-      mouseProp.kick.x = clamp(mouseProp.kick.x + dx * 0.004, -0.16, 0.16);
-      mouseProp.kick.z = clamp(mouseProp.kick.z + dy * 0.004, -0.12, 0.12);
+      mouseProp.nudge(dx, dy);
       wake(t);
     },
     mouseButton(down) { click('left', down); },
@@ -587,11 +586,24 @@
     mouseClick(button, down) {
       click(button === 'right' ? 'right' : button === 'left' ? 'left' : 'other', down);
     },
-    // Canvas CSS pixels; may lie outside the canvas so the eyes keep following the pointer.
-    cursor(x, y) {
-      if (!S.cursor || Math.abs(S.cursor.x - x) + Math.abs(S.cursor.y - y) > 3) S.cursorSeen = now();
+    // Canvas CSS pixels; may lie outside the canvas so the eyes keep following the pointer. The
+    // host polls the OS pointer, so this is where real mouse movement arrives: it wakes the cat,
+    // feeds the speed that makes it curious, and nudges the mouse on the mat.
+    cursor(x, y, u, v) {
+      const t = now();
+      const was = S.cursor;
       S.cursor = { x, y };
-      S.busyUntil = Math.max(S.busyUntil, now() + 0.6);
+      S.busyUntil = Math.max(S.busyUntil, t + 0.6);
+      // `u, v` is the same pointer in whole-screen coordinates (0..1); the mat maps it.
+      if (typeof u === 'number' && typeof v === 'number') mouseProp.aim(u, v);
+      if (!was) return;
+      const dx = x - was.x, dy = y - was.y;
+      // A pixel of sensor noise is not a movement; anything more is the user's hand.
+      if (Math.abs(dx) + Math.abs(dy) < 2) return;
+      S.cursorSeen = t;
+      S.lastMouse = t;
+      S.moves.push([t, Math.hypot(dx, dy)]);
+      wake(t);
     },
     pet(down, x) {
       const t = now();
@@ -631,6 +643,7 @@
       zs.length = 0;
       popups.length = 0;
       keyboard.releaseAll();
+      mouseProp.clearTrail();
       for (const k of ['shift', 'hunch', 'squash', 'yaw', 'roll', 'gazeX', 'gazeY', 'ears']) P[k].set(0);
       P.pitch.set(-0.28);
       for (const p of Object.values(paws)) { p.key = null; p.down = false; p.t0 = -100; }

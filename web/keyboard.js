@@ -227,6 +227,50 @@
   K.scene.add(cable.mesh);
   const cableStart = V(0, 0, 0), cableEnd = V(-1.6, 0.02, 1.7), cableMid = V(0, 0, 0);
   const faceTop = V(0, 0, 0);
+
+  // A small mat under the mouse, in the same sticker language as the desk: an oat-coloured cloth
+  // and nothing else: the outline alone defines it, a second line inside only makes noise. Bigger
+  // than the mouse by a margin on every side, so the mouse can wander over it without hanging off.
+  const PAD = { w: 0.74, d: 0.78, r: 0.09, h: 0.012 };
+  const mat = new THREE.Group();
+  mat.position.set(MOUSE_HOME.x + 0.03, 0, MOUSE_HOME.z + 0.02);
+  mat.rotation.y = -0.06;
+  K.scene.add(mat);
+  // The rim sits a hair lower than the cloth, so it reads as a thin dark edge around it: enough to
+  // sit on a wallpaper, not a frame.
+  mat.add(
+    slab(PAD.w + 0.016, PAD.d + 0.016, PAD.h * 0.55, PAD.r + 0.008, '#2a2823', 0),
+    slab(PAD.w, PAD.d, PAD.h, PAD.r, '#ded7c5', 0),
+  );
+
+  // What the mat remembers of the pointer: a short dotted track where it has just been, the dots
+  // shrinking and fading back down the trail. Dots rather than a line at this size — a hairline on
+  // a 60 px mat reads as a scratch, a dotted track reads as a path.
+  const trailGeo = new THREE.CircleGeometry(1, 10);
+  trailGeo.rotateX(-Math.PI / 2);
+  const trailMat = () => new THREE.MeshBasicMaterial({ color: '#93a85c', transparent: true, opacity: 0, depthWrite: false });
+  const DOTS = 16;
+  const dots = [];                       // { mesh, x, z, t }, oldest first
+  for (let i = 0; i < DOTS; i++) {
+    const mesh = new THREE.Mesh(trailGeo, trailMat());
+    mesh.renderOrder = 4;
+    mesh.visible = false;
+    K.scene.add(mesh);
+    dots.push({ mesh, x: 0, z: 0, t: -100 });
+  }
+  let dotT = 0;
+  const DOT = { life: 1.6, gap: 0.024, y: PAD.h + 0.004 };
+  function retrace() {
+    for (let i = dots.length - 1; i >= 0; i--) {
+      const d = dots[i], age = dotT - d.t;
+      if (age > DOT.life) { d.mesh.visible = false; continue; }
+      const left = 1 - age / DOT.life;
+      d.mesh.visible = true;
+      d.mesh.position.set(d.x, DOT.y, d.z);
+      d.mesh.scale.setScalar(0.008 + 0.004 * left);
+      d.mesh.material.opacity = 0.7 * left;
+    }
+  }
   K.mouseProp = {
     group: mouse,
     home: MOUSE_HOME,
@@ -238,10 +282,50 @@
     right: 0,
     // The disc follows the real mouse with a little lag and slides back home when let go.
     follow: new K.Spring(V(0, 0, 0), 4, 0.75),
+    // Where the real pointer is on the mat, in world units out from the mat's centre; the host maps
+    // the pointer onto the screen and hands the page `u, v` in 0..1. 轻微映射: the little mouse
+    // leans part of the way after it — enough that the two agree, never enough to reach the keyboard
+    // (there is only a few millimetres of mat to its right).
+    ghost: V(0, 0, 0),
+    aimed: false,
+    aim(u, v) {
+      this.aimed = true;
+      this.ghost.set((u - 0.5) * 0.66, 0, (v - 0.5) * 0.62);
+      this.kick.set(K.clamp(this.ghost.x * 0.2, -0.10, 0.02), 0, this.ghost.z * 0.2);
+    },
+    // A host that only reports deltas (the Mac app) sends no whole-screen mapping, so walk the
+    // ghost after them instead: the mat still picks the pointer up, just without the absolute
+    // position to put it back where it belongs.
+    nudge(dx, dy) {
+      if (this.aimed) return;
+      this.ghost.x = K.clamp(this.ghost.x + dx * 0.004, -0.31, 0.31);
+      this.ghost.z = K.clamp(this.ghost.z + dy * 0.004, -0.28, 0.28);
+      this.kick.set(K.clamp(this.ghost.x * 0.2, -0.10, 0.02), 0, this.ghost.z * 0.2);
+    },
+    clearTrail() {
+      dotT = 0;
+      for (const d of dots) { d.t = -100; d.mesh.visible = false; }
+    },
+    // How many dots the mat is holding: handy when checking the trail from the console.
+    trailMarks() {
+      let n = 0;
+      for (const d of dots) if (d.mesh.visible) n += 1;
+      return n;
+    },
     update(dt, left, right, other) {
-      this.kick.multiplyScalar(1 - K.approach(3, dt));
+      dotT += dt;
       this.offset.copy(this.follow.step(this.kick, dt));
       mouse.position.copy(MOUSE_HOME).add(this.offset);
+      // A dot on the mat each time the pointer has travelled a little. The dots come from the
+      // pointer, not from the mouse: the mouse is only a cat's toy on the mat, while the path is
+      // the user's own hand.
+      const x = mat.position.x + this.ghost.x, z = mat.position.z + this.ghost.z;
+      const newest = dots[dots.length - 1];
+      if (Math.abs(x - newest.x) + Math.abs(z - newest.z) > DOT.gap) {
+        const d = dots.shift();
+        dots.push({ mesh: d.mesh, x, z, t: dotT });
+      }
+      retrace();
       const down = left || right || other;
       this.pressed += ((down ? 1 : 0) - this.pressed) * K.approach(30, dt);
       this.left += ((left ? 1 : 0) - this.left) * K.approach(30, dt);
