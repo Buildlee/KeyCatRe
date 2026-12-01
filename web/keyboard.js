@@ -195,15 +195,26 @@
   wheel.scale.set(0.016, 0.012, 0.03);
   wheel.position.set(0, onTop(0, ML * 0.5) + 0.004, ML * 0.5);
   wheel.renderOrder = 7;
-  // The left button lights up on a click, like the keys do.
-  const buttonGeo = new THREE.CircleGeometry(1, 24, 0, Math.PI / 2);
-  buttonGeo.rotateX(Math.PI / 2);
-  const buttonMat = new THREE.MeshBasicMaterial({ color: '#b9d84f', transparent: true, opacity: 0, depthTest: false });
-  const button = new THREE.Mesh(buttonGeo, buttonMat);
-  button.scale.set(MW * 0.78, 1, ML * 0.82);
-  button.position.set(0.004, onTop(0.04, ML * 0.4) + 0.001, ML * 0.08);
-  button.renderOrder = 5;
-  shape.add(shell('#f4f1e6', 0.03, -2), shell('#1d1d1b', 0.013, -1), dome, button, seam.mesh, wheel);
+  // The left and right buttons light up on a click, like the keys do. Each half is the quadrant of
+  // the shell it covers: one either side of the seam, both reaching from the seam to the front.
+  const padGeo = start => {
+    const g = new THREE.CircleGeometry(1, 18, start, Math.PI / 2);
+    g.rotateX(Math.PI / 2);
+    return g;
+  };
+  const padMat = () => new THREE.MeshBasicMaterial({ color: '#b9d84f', transparent: true, opacity: 0, depthTest: false });
+  // Screen-left half of the shell is theta π/2..π, screen-right is 0..π/2. The cat's board already
+  // mirrors the user (left-hand keys land on screen right), so the user's left button does the same
+  // and lights the screen-right half.
+  const leftMat = padMat(), rightMat = padMat();
+  const leftButton = new THREE.Mesh(padGeo(0), leftMat);
+  const rightButton = new THREE.Mesh(padGeo(Math.PI / 2), rightMat);
+  for (const pad of [leftButton, rightButton]) {
+    pad.scale.set(MW * 0.78, 1, ML * 0.82);
+    pad.position.set(0.004, onTop(0.04, ML * 0.4) + 0.001, ML * 0.08);
+    pad.renderOrder = 5;
+  }
+  shape.add(shell('#f4f1e6', 0.03, -2), shell('#1d1d1b', 0.013, -1), dome, leftButton, rightButton, seam.mesh, wheel);
   K.scene.add(mouse);
   // Cable: leaves the front of the mouse and curls away to the left, off the desk.
   const cable = new K.TaperTube(24, 6, K.flat('#2a2a27'), 1);
@@ -217,14 +228,20 @@
     offset: V(0, 0, 0),
     kick: V(0, 0, 0),
     pressed: 0,
+    left: 0,
+    right: 0,
     // The disc follows the real mouse with a little lag and slides back home when let go.
     follow: new K.Spring(V(0, 0, 0), 4, 0.75),
-    update(dt, down) {
+    update(dt, left, right, other) {
       this.kick.multiplyScalar(1 - K.approach(3, dt));
       this.offset.copy(this.follow.step(this.kick, dt));
       mouse.position.copy(MOUSE_HOME).add(this.offset);
+      const down = left || right || other;
       this.pressed += ((down ? 1 : 0) - this.pressed) * K.approach(30, dt);
-      buttonMat.opacity = 0.9 * this.pressed;
+      this.left += ((left ? 1 : 0) - this.left) * K.approach(30, dt);
+      this.right += ((right ? 1 : 0) - this.right) * K.approach(30, dt);
+      leftMat.opacity = 0.9 * this.left;
+      rightMat.opacity = 0.9 * this.right;
       // A click squashes the mouse a touch under the paw.
       shape.scale.set(1 + 0.03 * this.pressed, 1 - 0.1 * this.pressed, 1);
       // The cable hangs from the front of the mouse and sags on its way off the desk.

@@ -7,6 +7,8 @@
 
 mod autostart;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod foreground;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod hook;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keymap;
@@ -16,7 +18,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -40,6 +42,10 @@ const PANEL: &str = "panel";
 const SETTINGS: &str = "settings";
 const TRAY: &str = "tray";
 const DEV: bool = cfg!(debug_assertions);
+
+/// Frame interval for the pump thread. 16 ms (60 fps) while the cat is on screen; while it is
+/// hidden behind another window a slow poll is enough, so a hidden cat costs almost nothing.
+static TICK_MS: AtomicU64 = AtomicU64::new(16);
 
 // The web scene talks to its host through `window.webkit.messageHandlers.<name>.postMessage`,
 // the WKWebView bridge the mac build uses. Recreate that shape on top of Tauri IPC so web/ stays
@@ -71,6 +77,10 @@ struct Host {
     last_cursor: (i32, i32),
     key_events: u64,
     held: HashSet<u32>,
+    /// Hidden because another app is maximized, not because the user asked: the menu's 显示 puts
+    /// the cat back by clearing `manual_hidden`, but nothing else may override a manual hide.
+    auto_hidden: bool,
+    manual_hidden: bool,
 }
 
 /// Settings with their defaults applied, the same keys and fallbacks as the mac build.
@@ -87,6 +97,8 @@ struct Settings {
     sleep_after: f64,
     tune: Value,
     scale: f64,
+    /// Step aside while another app is maximized or fullscreen. On by default.
+    auto_hide: bool,
 }
 
 impl Host {
@@ -108,6 +120,7 @@ impl Host {
             sleep_after: number("sleepAfter").unwrap_or(60.0),
             tune: self.store.get("tune").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
             scale: number("catScale").filter(|v| *v > 0.3).unwrap_or(0.9),
+            auto_hide: self.store.get("autoHide") != Some(&Value::Bool(false)),
             coat,
         }
     }
@@ -292,6 +305,10 @@ fn tick(app: &AppHandle) {
     if !host(app).page_ready {
         return;
     }
+    // A hidden cat has nothing to follow: skip the pointer work and the page calls entirely.
+    if !panel.is_visible().unwrap_or(true) {
+        return;
+    }
     let Ok(pointer) = app.cursor_position() else { return };
     let dragged = host(app).drag.as_mut().map(|drag| {
         drag.last = (
@@ -351,7 +368,7 @@ fn start_pump(app: &AppHandle) {
         .spawn(move || {
             // Holding a sender keeps the channel open even if the hook never started.
             let _sink = sink;
-            let frame = Duration::from_millis(16);
+            let mut frame = Duration::from_millis(TICK_MS.load(Ordering::Relaxed));
             let mut next = Instant::now() + frame;
             loop {
                 match inputs.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -360,6 +377,9 @@ fn start_pump(app: &AppHandle) {
                         let _ = app.run_on_main_thread(move || on_input(&app2, input));
                     }
                     Err(RecvTimeoutError::Timeout) => {
+                        // Hidden or paused, the tick slows right down instead of waking 60 times a
+                        // second for nothing.
+                        frame = Duration::from_millis(TICK_MS.load(Ordering::Relaxed));
                         next = Instant::now() + frame;
                         if !queued.swap(true, Ordering::AcqRel) {
                             let (app2, queued) = (app.clone(), queued.clone());
@@ -390,6 +410,10 @@ fn pointer_in_panel(app: &AppHandle) -> Option<(WebviewWindow, (f64, f64))> {
 }
 
 fn on_input(app: &AppHandle, input: Input) {
+    // The hooks are lifted while hidden; anything still queued from before that is dropped too.
+    if hook::paused() {
+        return;
+    }
     match input {
         Input::Key { id, code, down } => {
             {
@@ -430,7 +454,13 @@ fn on_button(app: &AppHandle, button: Button, down: bool) {
         stop_pet(app);
         stop_drag(app);
     }
-    js(app, &format!("cat.mouseButton({down})"));
+    // Left and right light their own half of the shell under the paw, like the keys do.
+    let side = match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Other => "other",
+    };
+    js(app, &format!("cat.mouseClick('{side}',{down})"));
 }
 
 fn start_pet(app: &AppHandle, panel: &WebviewWindow, pointer: (f64, f64)) {
@@ -471,6 +501,60 @@ fn stop_drag(app: &AppHandle) {
     if let Some(panel) = panel(app) {
         let _ = panel.set_ignore_cursor_events(ignore);
     }
+}
+
+// MARK: Auto hide
+
+/// Brings the window in line with `manual_hidden` / `auto_hidden`. A hidden cat stops drawing and
+/// stops listening: the page loop is paused, the pump drops to 4 Hz and the global input hooks are
+/// lifted, so while another app has the screen nothing of KeyCat runs.
+fn apply_visibility(app: &AppHandle) {
+    let hide = {
+        let h = host(app);
+        h.manual_hidden || h.auto_hidden
+    };
+    TICK_MS.store(if hide { 250 } else { 16 }, Ordering::Relaxed);
+    hook::set_paused(hide);
+    let Some(panel) = panel(app) else { return };
+    if panel.is_visible().unwrap_or(true) != !hide {
+        if hide {
+            let _ = panel.hide();
+        } else {
+            let _ = panel.show();
+        }
+        js(app, if hide { "cat.pause()" } else { "cat.resume()" });
+        log(if hide { "cat hidden" } else { "cat shown" });
+        rebuild_menu(app);
+    }
+}
+
+/// Watches what has the foreground: when another app goes maximized or fullscreen the cat steps
+/// aside, and it comes back when that app is put away. Polled off the main thread, so it costs no
+/// hooks of its own and never touches the UI thread unless the answer changes.
+fn start_foreground_watch(app: &AppHandle) {
+    let app = app.clone();
+    thread::Builder::new()
+        .name("foreground".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_millis(400));
+            let enabled = {
+                let h = host(&app);
+                h.store.get("autoHide") != Some(&Value::Bool(false))
+            };
+            let want = enabled && foreground::blocking() && !host(&app).manual_hidden;
+            let changed = {
+                let mut h = host(&app);
+                let changed = h.auto_hidden != want;
+                h.auto_hidden = want;
+                changed
+            };
+            if changed {
+                let runner = app.clone();
+                let inner = runner.clone();
+                let _ = runner.run_on_main_thread(move || apply_visibility(&inner));
+            }
+        })
+        .expect("spawn foreground thread");
 }
 
 // MARK: Bridge
@@ -633,6 +717,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         ])?,
     )?);
     items.push(toggle(app, "隐私模式（不显示键名）", "privacy", s.privacy)?);
+    items.push(toggle(app, "最大化/全屏时自动隐藏", "autoHide", s.auto_hide)?);
     items.push(action(app, "settings", "调节反应…")?);
     items.push(separator(app)?);
     items.push(if DEV {
@@ -679,6 +764,13 @@ fn on_menu(app: &AppHandle, id: &str) {
         if let Ok(value) = serde_json::from_str::<Value>(raw) {
             host(app).store.set(key, value);
             push_options(app);
+            if key == "autoHide" {
+                // Turning the switch off brings the cat straight back, even if a window is maximized.
+                if !host(app).settings().auto_hide {
+                    host(app).auto_hidden = false;
+                }
+                apply_visibility(app);
+            }
         }
     } else if let Some(value) = id.strip_prefix("scale:").and_then(|raw| raw.parse::<f64>().ok()) {
         apply_scale(app, value, true);
@@ -700,9 +792,19 @@ fn on_menu(app: &AppHandle, id: &str) {
                 apply_scale(app, scale, false);
             }
             "visibility" => {
-                if let Some(panel) = panel(app) {
-                    let _ = if panel.is_visible().unwrap_or(false) { panel.hide() } else { panel.show() };
+                // 隐藏 is a choice of the user's, so it survives a maximized window coming and going.
+                let hidden = {
+                    let h = host(app);
+                    h.manual_hidden || h.auto_hidden
+                };
+                {
+                    let mut h = host(app);
+                    h.manual_hidden = !hidden;
+                    if !h.manual_hidden {
+                        h.auto_hidden = false;
+                    }
                 }
+                apply_visibility(app);
             }
             "quit" => app.exit(0),
             _ => {}
@@ -766,14 +868,16 @@ fn start_status_reports(app: &AppHandle) {
 }
 
 fn write_status(app: &AppHandle, ticks: f64) {
-    let (hook_ready, key_events) = {
+    let (hook_ready, key_events, hidden) = {
         let h = host(app);
-        (h.hook_ready, h.key_events)
+        (h.hook_ready, h.key_events, h.manual_hidden || h.auto_hidden)
     };
     let line = format!(
-        "{} keyboard={} keyEvents={key_events} fps={}\n",
+        "{} keyboard={} hidden={} paused={} keyEvents={key_events} fps={}\n",
         timestamp(),
         if hook_ready { "active" } else { "missing" },
+        if hidden { "yes" } else { "no" },
+        if hook::paused() { "yes" } else { "no" },
         ticks.round()
     );
     let _ = fs::write(data_dir().join("status.txt"), line);
@@ -795,6 +899,8 @@ fn setup(app: &AppHandle) -> tauri::Result<()> {
         last_cursor: (-9999, -9999),
         key_events: 0,
         held: HashSet::new(),
+        auto_hidden: false,
+        manual_hidden: false,
     }));
     create_panel(app)?;
     TrayIconBuilder::with_id(TRAY)
@@ -803,6 +909,7 @@ fn setup(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .build(app)?;
     start_pump(app);
+    start_foreground_watch(app);
     // Built after the hook came up, so a failed hook shows in the menu.
     rebuild_menu(app);
     log(&format!("started v{}", app.package_info().version));

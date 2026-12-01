@@ -11,6 +11,8 @@
   const opts = { privacy: false, sleepAfter: 60 };
   const S = {
     lastInput: now(), lastKey: -100, lastMouse: -100, mouseDown: false,
+    // Left / right / middle-or-side, so the mouse shell can light the button actually pressed.
+    mouseLeft: false, mouseRight: false, mouseOther: false,
     cursor: null, cursorSeen: -100, petting: false, petUntil: 0, petX: 0,
     sleep: 0, asleep: false, wakeAt: -100, nextBlink: now() + 3, nextZ: 0,
     rub: 0, busyUntil: now() + 2, lastPaw: 'R', hit: 'none',
@@ -75,6 +77,15 @@
   }
 
   function mousing(t) { return S.mouseDown || t - S.lastMouse < 1.4; }
+
+  // A mouse button went down or up: remember which one, and count any press as mouse activity.
+  function click(button, down) {
+    const t = now();
+    S[button === 'right' ? 'mouseRight' : button === 'left' ? 'mouseLeft' : 'mouseOther'] = down;
+    S.mouseDown = S.mouseLeft || S.mouseRight || S.mouseOther;
+    S.lastMouse = t;
+    wake(t);
+  }
 
   function key(code, down) {
     const t = now();
@@ -253,7 +264,7 @@
     const pet = t < S.petUntil;
 
     keyboard.update(dt);
-    mouseProp.update(dt, S.mouseDown);
+    mouseProp.update(dt, S.mouseLeft, S.mouseRight, S.mouseOther);
     updatePaw('L', paws.L, t, dt);
     updatePaw('R', paws.R, t, dt);
     updateTailTap(t, dt);
@@ -520,9 +531,12 @@
     return 'none';
   }
 
-  let last = now(), frame = 0;
+  // `paused` stops the whole frame loop while the cat is hidden: no animation frame is requested,
+  // nothing is drawn and nothing steps, so a hidden cat costs no CPU at all.
+  let last = now(), frame = 0, paused = false, raf = 0;
   function loop() {
-    requestAnimationFrame(loop);
+    raf = requestAnimationFrame(loop);
+    if (paused) return;
     S.ticks = (S.ticks || 0) + 1;
     if (frozen !== null) return;
     const t = now();
@@ -544,6 +558,19 @@
 
   window.cat = {
     key(code, down) { key(code, down); },
+    // The host hides the cat behind a maximized window: stop drawing until it comes back.
+    pause() {
+      if (paused) return;
+      paused = true;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+    },
+    resume() {
+      if (!paused) return;
+      paused = false;
+      last = now();
+      raf = requestAnimationFrame(loop);
+    },
     mouseMove(dx, dy) {
       const t = now();
       if (Math.abs(dx) + Math.abs(dy) < 0.5) return;
@@ -554,7 +581,12 @@
       mouseProp.kick.z = clamp(mouseProp.kick.z + dy * 0.004, -0.12, 0.12);
       wake(t);
     },
-    mouseButton(down) { const t = now(); S.mouseDown = down; S.lastMouse = t; wake(t); },
+    mouseButton(down) { click('left', down); },
+    // Left and right light their own half of the mouse shell, and any press takes the paw to the
+    // mouse: the same reaction whichever button the user actually uses.
+    mouseClick(button, down) {
+      click(button === 'right' ? 'right' : button === 'left' ? 'left' : 'other', down);
+    },
     // Canvas CSS pixels; may lie outside the canvas so the eyes keep following the pointer.
     cursor(x, y) {
       if (!S.cursor || Math.abs(S.cursor.x - x) + Math.abs(S.cursor.y - y) > 3) S.cursorSeen = now();
@@ -587,7 +619,8 @@
     // Makes the cat curious for a few seconds (the 调节 window's 试试 button).
     curiousNow(seconds = 3) { const t = now(); S.curiousUntil = t + seconds; S.busyUntil = t + seconds + 1; wake(t); },
     reset() {
-      S.mouseDown = false; S.lastMouse = -100; S.lastKey = -100; S.petting = false; S.petUntil = 0;
+      S.mouseDown = false; S.mouseLeft = false; S.mouseRight = false; S.mouseOther = false;
+      S.lastMouse = -100; S.lastKey = -100; S.petting = false; S.petUntil = 0;
       S.asleep = false; S.sleep = 0; S.lastInput = now(); S.busyUntil = now() + 2;
       S.strokes = []; S.excite = 0; S.act = null; S.nextAct = now() + 4;
       S.annoy = 0; S.cross = false; S.petStart = -1; S.thumpLift = 0;
