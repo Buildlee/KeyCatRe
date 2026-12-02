@@ -243,6 +243,10 @@
     slab(PAD.w, PAD.d, PAD.h, PAD.r, '#ded7c5', 0),
   );
 
+  // How far the little mouse may slide on its mat: a hand's width of cloth to the left and behind,
+  // but only a couple of millimetres to the right before the keyboard is in the way.
+  const REACH = { left: 0.13, right: 0.06, z: 0.115 };
+
   // What the mat remembers of the pointer: a short dotted track where it has just been, the dots
   // shrinking and fading back down the trail. Dots rather than a line at this size — a hairline on
   // a 60 px mat reads as a scratch, a dotted track reads as a path.
@@ -284,14 +288,18 @@
     follow: new K.Spring(V(0, 0, 0), 4, 0.75),
     // Where the real pointer is on the mat, in world units out from the mat's centre; the host maps
     // the pointer onto the screen and hands the page `u, v` in 0..1. 轻微映射: the little mouse
-    // leans part of the way after it — enough that the two agree, never enough to reach the keyboard
-    // (there is only a few millimetres of mat to its right).
+    // follows it part of the way across the mat, reaching its limit exactly at the edge of the
+    // screen instead of sticking there half-way. The reach is lopsided because the mat is: what the
+    // nose cannot do to the right, a slight turn does, so that side still answers.
     ghost: V(0, 0, 0),
+    turn: 0,
     aimed: false,
     aim(u, v) {
       this.aimed = true;
       this.ghost.set((u - 0.5) * 0.66, 0, (v - 0.5) * 0.62);
-      this.kick.set(K.clamp(this.ghost.x * 0.2, -0.10, 0.02), 0, this.ghost.z * 0.2);
+      const side = u < 0.5 ? REACH.left : REACH.right;
+      this.kick.set((u - 0.5) * 2 * side, 0, (v - 0.5) * 2 * REACH.z);
+      this.turn = (u - 0.5) * 0.26;
     },
     // A host that only reports deltas (the Mac app) sends no whole-screen mapping, so walk the
     // ghost after them instead: the mat still picks the pointer up, just without the absolute
@@ -300,11 +308,17 @@
       if (this.aimed) return;
       this.ghost.x = K.clamp(this.ghost.x + dx * 0.004, -0.31, 0.31);
       this.ghost.z = K.clamp(this.ghost.z + dy * 0.004, -0.28, 0.28);
-      this.kick.set(K.clamp(this.ghost.x * 0.2, -0.10, 0.02), 0, this.ghost.z * 0.2);
+      this.kick.set(
+        K.clamp(this.ghost.x * 0.42, -REACH.left, REACH.right),
+        0,
+        K.clamp(this.ghost.z * 0.32, -REACH.z, REACH.z),
+      );
+      this.turn = K.clamp(this.ghost.x * 0.45, -0.15, 0.15);
     },
     clearTrail() {
       dotT = 0;
       for (const d of dots) { d.t = -100; d.mesh.visible = false; }
+      this.turn = 0;
     },
     // How many dots the mat is holding: handy when checking the trail from the console.
     trailMarks() {
@@ -334,6 +348,8 @@
       rightMat.opacity = 0.9 * this.right;
       // A click squashes the mouse a touch under the paw.
       shape.scale.set(1 + 0.03 * this.pressed, 1 - 0.1 * this.pressed, 1);
+      // The nose leans towards the pointer's side of the screen.
+      shape.rotation.y = -0.18 + this.turn;
       // The cable hangs from the front of the mouse and sags on its way off the desk.
       mouse.updateMatrixWorld();
       cableStart.set(0, MH * 0.25, ML * 0.98).applyMatrix4(shape.matrixWorld);
